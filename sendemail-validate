@@ -1,0 +1,75 @@
+#!/bin/sh
+
+# Validate cover letters and patch series sent with git-send-email.
+# This is based on Git's sendemail-validate.sample, with concrete checks in
+# place of the original TODO placeholders.
+
+validate_cover_letter () {
+	file="$1"
+
+	# Require at least one non-blank line in the cover letter.
+	if ! awk 'NF { found=1; exit } END { exit found ? 0 : 1 }' "$file"
+	then
+		echo "sendemail-validate: error: cover letter is empty" >&2
+		return 1
+	fi
+}
+
+validate_patch () {
+	file="$1"
+
+	# Ensure that the patch applies without conflicts.
+	git am -3 "$file" || return
+
+	# Reject whitespace errors in the applied commit.
+	if ! git show --check --pretty=format: HEAD >/dev/null
+	then
+		echo "sendemail-validate: error: whitespace issues detected" >&2
+		return 1
+	fi
+
+	# Require a Signed-off-by trailer in the applied commit message.
+	if ! git log -1 --pretty=%B | grep -qi '^Signed-off-by: '
+	then
+		echo "sendemail-validate: error: missing Signed-off-by trailer" >&2
+		return 1
+	fi
+}
+
+validate_series () {
+	# Ensure repository state remains valid after the full series is applied.
+	git fsck --no-reflogs --strict --no-progress >/dev/null
+}
+
+# main -------------------------------------------------------------------------
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = 1
+then
+	remote=$(git config --default origin --get sendemail.validateRemote) &&
+	ref=$(git config --default HEAD --get sendemail.validateRemoteRef) &&
+	worktree=$(mktemp --tmpdir -d sendemail-validate.XXXXXXX) &&
+	git worktree add -fd --checkout "$worktree" "refs/remotes/$remote/$ref" &&
+	git config --replace-all sendemail.validateWorktree "$worktree"
+else
+	worktree=$(git config --get sendemail.validateWorktree)
+fi || {
+	echo "sendemail-validate: error: failed to prepare worktree" >&2
+	exit 1
+}
+
+unset GIT_DIR GIT_WORK_TREE
+cd "$worktree" &&
+
+if grep -q "^diff --git " "$1"
+then
+	validate_patch "$1"
+else
+	validate_cover_letter "$1"
+fi &&
+
+if test "$GIT_SENDEMAIL_FILE_COUNTER" = "$GIT_SENDEMAIL_FILE_TOTAL"
+then
+	git config --unset-all sendemail.validateWorktree &&
+	trap 'git worktree remove -ff "$worktree"' EXIT &&
+	validate_series
+fi
